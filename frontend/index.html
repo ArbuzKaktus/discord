@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Радиолаборатория</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <div class="workspace">
+    <header class="app-header" id="monitor">
+      <a class="brand" href="#monitor"><span class="brand-mark" aria-hidden="true">RF</span> Радиолаборатория</a>
+      <div class="header-status">
+        <code>radio-rx.local</code>
+        <span id="connection" class="connection" role="status">Подключение…</span>
+        <button type="button" id="demo" aria-pressed="false">Демо</button>
+      </div>
+    </header>
+    <aside class="sidebar" aria-label="Управление радиосвязью">
+      <div class="mode-toggle" role="group" aria-label="Режим просмотра">
+        <button type="button" class="mode-btn" data-view="rx" aria-pressed="true">Приём</button>
+        <button type="button" class="mode-btn" data-view="tx" aria-pressed="false">Передача</button>
+      </div>
+      <form class="session field-section" id="session">
+        <div class="session-header">
+          <h2>Параметры запуска</h2>
+          <span id="session-status" role="status">Приём остановлен</span>
+        </div>
+        <div class="session-controls">
+          <fieldset id="radio-settings">
+            <label>Радиоканал <input name="channel" type="number" min="1" max="82" value="76" required></label>
+          </fieldset>
+          <fieldset id="tx-settings" aria-label="Параметры видео H.264" hidden disabled>
+            <label>Разрешение
+              <span class="resolution-select">
+                <select name="size">
+                  <option value="160x120">160 × 120</option>
+                  <option value="320x240" selected>320 × 240</option>
+                  <option value="640x480">640 × 480</option>
+                  <option value="custom">Своё разрешение</option>
+                </select>
+              </span>
+            </label>
+            <div class="dimensions" id="custom-resolution" hidden>
+              <label>Ширина, px <input name="width" type="number" min="16" max="1920" step="2" value="320" required disabled></label>
+              <label>Высота, px <input name="height" type="number" min="16" max="1080" step="2" value="240" required disabled></label>
+            </div>
+            <label>Кадров/с <input name="fps" type="number" min="1" max="30" value="5" required></label>
+            <label>Битрейт H.264, кбит/с <input name="bitrateKbps" type="number" min="1" max="2000" value="64" required></label>
+          </fieldset>
+          <button type="submit" class="session-action" id="session-action">Запустить приём</button>
+        </div>
+        <p id="session-error" role="alert" hidden></p>
+      </form>
+    </aside>
+    <main>
+      <section class="feed" aria-labelledby="feed-title">
+        <header><h2 id="feed-title">Приём</h2><code id="feed-node">radio-rx</code></header>
+        <div class="screen">
+          <img id="feed-video" hidden alt="Видео приёмника">
+          <div class="test-pattern" hidden role="img" aria-label="Демонстрационные цветные полосы"><span></span></div>
+          <p class="placeholder">Ожидание потока</p>
+        </div>
+        <footer><span id="feed-source">После радиоканала</span><span class="metrics" id="feed-metrics">—</span></footer>
+      </section>
+
+      <section id="journal" class="journal" aria-labelledby="journal-title">
+        <header class="journal-header">
+          <h2 id="journal-title">Журнал событий</h2>
+          <button type="button" id="pause" aria-pressed="false">Пауза</button>
+        </header>
+        <div id="filters" class="filters" role="group" aria-label="Группы журнала"></div>
+        <div id="logs" class="logs"></div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

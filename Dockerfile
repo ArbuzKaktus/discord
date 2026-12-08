@@ -1,7 +1,7 @@
 FROM debian:trixie-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates cmake g++ git make \
+    && apt-get install -y --no-install-recommends ca-certificates cmake g++ git make zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
 ARG RF24_VERSION=v1.6.2

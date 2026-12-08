@@ -22,10 +22,18 @@ const pauseButton = document.getElementById("pause");
 const demoButton = document.getElementById("demo");
 const sessionForm = document.getElementById("session");
 const sessionAction = document.getElementById("session-action");
+const codecApply = document.getElementById("codec-apply");
+const activeCodec = document.getElementById("active-codec");
+let shownCodec = "";
 const sessionStatus = document.getElementById("session-status");
 const sessionError = document.getElementById("session-error");
 const radioSettings = document.getElementById("radio-settings");
 const txSettings = document.getElementById("tx-settings");
+const videoSource = document.getElementById("video-source");
+const fileInput = document.getElementById("video-file");
+const filePreview = document.getElementById("file-preview");
+const uploadStatus = document.getElementById("upload-status");
+let previewUrl = "";
 const resolution = sessionForm.elements.namedItem("size");
 const customResolution = document.getElementById("custom-resolution");
 const media = document.getElementById("feed-video");
@@ -151,10 +159,32 @@ function renderFeed() {
     placeholder.textContent = running ? "Ожидание потока" : `${view.title} остановлен${activeView === "tx" ? "а" : ""}`;
   }
 
+  renderFrames(source);
   const items = [];
   if (Number.isFinite(source?.fps)) items.push(`${source.fps.toLocaleString("ru-RU")} к/с`);
   if (Number.isInteger(source?.frameId)) items.push(`кадр № ${source.frameId}`);
   document.getElementById("feed-metrics").textContent = items.join(" · ") || "—";
+}
+
+function renderFrames(source) {
+  const q = latestStatus.tx?.queue;
+  const queued = q?.pending?.map(f => `${f.key ? "IDR" : "P"} · ${f.size} Б · ${f.waitMs} мс`).join(", ");
+  document.getElementById("radio-queue").textContent = q
+    ? `Очередь TX: ${q.depth}/${q.limit} кадров · ${q.bytes} Б. В передаче: ${q.inFlightBytes} Б. Последняя отправка: ${q.radioMs} мс. Подтверждено: ${q.sent}. Ошибок доставки: ${q.failed}. Сброшено до радио: ${q.dropped}.${queued ? " Ожидают: " + queued : ""}`
+    : "Очередь TX · нет данных";
+  const rx = activeView === "rx";
+  document.getElementById("frame-caption").textContent = rx ? "Последние кадры после радиоканала" : "Последние кадры кодера TX";
+  const ageHeading = document.getElementById("age-heading");
+  ageHeading.textContent = rx ? "До RX, мс" : "До превью, мс";
+  ageHeading.title = "От сборки H.264 на TX до готовности JPEG на выбранной плате. Для RX часы обеих Pi должны быть синхронизированы.";
+  const rows = [...(source?.history ?? [])].reverse().map(f => {
+    const row = document.createElement("tr");
+    for (const value of [f.id, f.key ? "IDR" : "P", f.size, Math.ceil((f.size + 25) / 27), f.ageMs, f.captureMs ? f.timestampMs + f.ageMs - f.captureMs : "—"]) {
+      row.insertCell().textContent = value;
+    }
+    return row;
+  });
+  document.getElementById("frame-history").replaceChildren(...rows);
 }
 
 function renderSession() {
@@ -163,7 +193,32 @@ function renderSession() {
   const role = transmitting ? "передачу" : "приём";
   const action = running ? "Остановить" : "Запустить";
   txSettings.hidden = !transmitting;
-  txSettings.disabled = !transmitting || running || changingSession;
+  txSettings.disabled = !transmitting || changingSession;
+  codecApply.hidden = !(transmitting && running);
+  codecApply.disabled = changingSession;
+  const codec = latestStatus.tx?.codec;
+  activeCodec.hidden = !(transmitting && running && codec);
+  if (codec) {
+    activeCodec.textContent = `Сейчас: ${codec.width} × ${codec.height} · ${codec.fps} к/с · ${codec.bitrateKbps} кбит/с · GOP ${codec.gop} · ${codec.profile} · ${codec.preset}`;
+    const signature = JSON.stringify(codec);
+    if (signature !== shownCodec) {
+      shownCodec = signature;
+      const size = `${codec.width}x${codec.height}`;
+      resolution.value = [...resolution.options].some(option => option.value === size) ? size : "custom";
+      for (const [name, value] of Object.entries(codec)) sessionForm.elements.namedItem(name).value = value;
+    }
+  } else {
+    shownCodec = "";
+  }
+  videoSource.disabled = running;
+  document.getElementById("video-mirror").disabled = running;
+  document.getElementById("file-loop").disabled = running;
+  sessionForm.elements.queueFrames.disabled = running;
+  const fileMode = transmitting && videoSource.value === "file";
+  document.getElementById("file-source").hidden = !fileMode;
+  fileInput.required = fileMode && !running;
+  fileInput.disabled = !fileMode || running;
+  if (!fileMode || running) filePreview.pause();
   const custom = resolution.value === "custom";
   customResolution.hidden = !custom;
   for (const input of customResolution.querySelectorAll("input")) {
@@ -171,26 +226,68 @@ function renderSession() {
   }
   radioSettings.disabled = running || changingSession;
   sessionAction.disabled = changingSession;
+  sessionAction.formNoValidate = running;
   demoButton.disabled = changingSession;
   sessionAction.dataset.running = String(running);
   sessionAction.textContent = `${action} ${role}`;
   sessionStatus.textContent = changingSession ? "Выполняем команду…" : running ? "Запущено" : "Остановлено";
 }
 
+function uploadVideo(file) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("POST", "/api/video-file");
+    request.responseType = "json";
+    request.upload.onprogress = event => {
+      if (event.lengthComputable) uploadStatus.textContent = `Загрузка · ${Math.round(100 * event.loaded / event.total)} %`;
+    };
+    request.upload.onload = () => { uploadStatus.textContent = "Проверка видео на TX…"; };
+    request.onload = () => {
+      if (request.status === 200 && request.response?.fileId) resolve(request.response.fileId);
+      else reject(new Error(request.response?.error || `Ошибка загрузки HTTP ${request.status}`));
+    };
+    request.onerror = () => reject(new Error("Связь прервалась во время загрузки"));
+    request.send(file);
+  });
+}
+
+fileInput.addEventListener("change", () => {
+  filePreview.pause();
+  filePreview.removeAttribute("src");
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  const file = fileInput.files[0];
+  previewUrl = file ? URL.createObjectURL(file) : "";
+  filePreview.hidden = !previewUrl;
+  if (previewUrl) filePreview.src = previewUrl;
+  filePreview.load();
+  fileInput.setCustomValidity(file?.size > 128 * 1024 * 1024 ? "Максимальный размер файла — 128 МиБ" : "");
+});
+videoSource.addEventListener("change", renderSession);
+
 async function changeSession(event) {
   event.preventDefault();
   if (changingSession) return;
   const mode = activeView;
   const start = latestStatus[mode]?.running !== true;
+  const apply = event.submitter === codecApply;
   const params = new FormData(sessionForm);
   const payload = { mode };
-  if (start) {
-    payload.channel = Number(params.get("channel"));
+  if (start || apply) {
+    if (start) payload.channel = Number(params.get("channel"));
     if (mode === "tx") {
       const [width, height] = params.get("size") === "custom"
         ? [Number(params.get("width")), Number(params.get("height"))]
         : params.get("size").split("x").map(Number);
-      payload.video = { codec: "h264", width, height, fps: Number(params.get("fps")), bitrateKbps: Number(params.get("bitrateKbps")) };
+      payload.video = {
+        codec: "h264", width, height, source: videoSource.value,
+        mirror: document.getElementById("video-mirror").checked,
+        fps: Number(params.get("fps")),
+        bitrateKbps: Number(params.get("bitrateKbps")),
+        gop: Number(params.get("gop")),
+        queueFrames: Number(params.get("queueFrames")),
+        profile: params.get("profile"),
+        preset: params.get("preset"),
+      };
     }
   }
 
@@ -199,19 +296,33 @@ async function changeSession(event) {
   sessionRevision++;
   renderSession();
   try {
+    if (start && payload.video?.source === "file") {
+      filePreview.pause();
+      payload.video.startMs = filePreview.ended ? 0 : Math.round(filePreview.currentTime * 1000) || 0;
+      payload.video.loop = document.getElementById("file-loop").checked;
+      if (!demo) {
+        uploadStatus.textContent = "Загрузка на передатчик…";
+        uploadStatus.hidden = false;
+        payload.video.fileId = await uploadVideo(fileInput.files[0]);
+      }
+    }
     if (demo) {
-      latestStatus[mode] = start ? { ...views[mode].demo, running: true } : { running: false };
+      if (!apply) latestStatus[mode] = start ? { ...views[mode].demo, running: true } : { running: false };
+      if (payload.video) {
+        const { width, height, fps, bitrateKbps, gop, profile, preset } = payload.video;
+        latestStatus.tx.codec = { width, height, fps, bitrateKbps, gop, profile, preset };
+      }
       if (payload.video) latestStatus.tx.fps = payload.video.fps;
       const description = payload.video
-        ? `, H.264 ${payload.video.width} × ${payload.video.height}, ${payload.video.fps} к/с, ${payload.video.bitrateKbps} кбит/с`
+        ? `, H.264 ${payload.video.width} × ${payload.video.height}, ${payload.video.fps} к/с, ${payload.video.bitrateKbps} кбит/с, GOP ${payload.video.gop}, ${payload.video.profile}, ${payload.video.preset}`
         : "";
-      appendLog({ type: mode, line: start ? `Демо: запуск на канале ${payload.channel}${description}.` : "Демо: остановка." });
+      appendLog({ type: mode, line: apply ? `Демо: обновление H.264${description}.` : start ? `Демо: запуск на канале ${payload.channel}${description}.` : "Демо: остановка." });
     } else {
-      const response = await fetch(start ? "/api/start" : "/api/stop", {
+      const response = await fetch(apply ? "/api/codec" : start ? "/api/start" : "/api/stop", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(10000),
       });
       const state = await response.json().catch(() => null);
       if (!response.ok) throw new Error(state?.error || `HTTP ${response.status}`);
@@ -222,6 +333,7 @@ async function changeSession(event) {
     sessionError.textContent = `Команда для radio-${mode} не выполнена (${error.message}).`;
     sessionError.hidden = false;
   } finally {
+    uploadStatus.hidden = true;
     changingSession = false;
     renderFeed();
     renderSession();
@@ -283,7 +395,7 @@ async function startLive() {
     } catch {
       // Keep the last media state during a temporary request failure.
     } finally {
-      if (live === session) session.timer = setTimeout(poll, 2000);
+      if (live === session) session.timer = setTimeout(poll, 600);
     }
   }
   poll();

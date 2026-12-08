@@ -33,11 +33,24 @@
             <label>Радиоканал <input name="channel" type="number" min="1" max="82" value="76" required></label>
           </fieldset>
           <fieldset id="tx-settings" aria-label="Параметры видео H.264" hidden disabled>
+            <label>Источник видео
+              <span class="resolution-select"><select id="video-source">
+                <option value="camera">Камера TX</option><option value="file">Видеофайл</option>
+              </select></span>
+            </label>
+            <div class="file-source" id="file-source" hidden>
+              <label>Файл до 128 МиБ
+                <input id="video-file" type="file" accept="video/*,.mp4,.mov,.webm,.mkv,.avi,.ts">
+              </label>
+              <video id="file-preview" controls muted playsinline preload="metadata" hidden aria-label="Предпросмотр исходного файла"></video>
+              <small>Передача начнётся с позиции предпросмотра.</small>
+              <label class="check"><input type="checkbox" id="file-loop"> Повторять видео</label>
+            </div>
             <label>Разрешение
               <span class="resolution-select">
                 <select name="size">
-                  <option value="160x120">160 × 120</option>
-                  <option value="320x240" selected>320 × 240</option>
+                  <option value="160x120" selected>160 × 120</option>
+                  <option value="320x240">320 × 240</option>
                   <option value="640x480">640 × 480</option>
                   <option value="custom">Своё разрешение</option>
                 </select>
@@ -47,9 +60,41 @@
               <label>Ширина, px <input name="width" type="number" min="16" max="1920" step="2" value="320" required disabled></label>
               <label>Высота, px <input name="height" type="number" min="16" max="1080" step="2" value="240" required disabled></label>
             </div>
-            <label>Кадров/с <input name="fps" type="number" min="1" max="30" value="5" required></label>
+            <label>Кадров/с <input name="fps" type="number" min="1" max="30" value="15" required></label>
             <label>Битрейт H.264, кбит/с <input name="bitrateKbps" type="number" min="1" max="2000" value="64" required></label>
+            <label>Интервал I‑кадров (GOP)
+              <input name="gop" type="number" min="1" max="300" value="4" aria-describedby="gop-help" required>
+              <small id="gop-help">В кадрах. 1 = каждый кадр ключевой.</small>
+            </label>
+            <label>Очередь TX, кадров
+              <input name="queueFrames" type="number" min="1" max="8" value="2" required>
+            </label>
+            <label>Профиль H.264
+              <span class="resolution-select">
+                <select name="profile">
+                  <option value="baseline">Baseline</option>
+                  <option value="main">Main</option>
+                  <option value="high">High</option>
+                </select>
+              </span>
+            </label>
+            <label>Пресет x264
+              <span class="resolution-select">
+                <select name="preset">
+                  <option value="ultrafast">ultrafast</option>
+                  <option value="superfast">superfast</option>
+                  <option value="veryfast">veryfast</option>
+                  <option value="faster">faster</option>
+                  <option value="fast">fast</option>
+                  <option value="medium">medium</option>
+                </select>
+              </span>
+            </label>
+            <label class="check"><input type="checkbox" id="video-mirror"> Отразить по горизонтали</label>
           </fieldset>
+          <span id="upload-status" role="status" hidden></span>
+          <button type="submit" id="codec-apply" hidden>Применить настройки H.264</button>
+          <small id="active-codec" hidden></small>
           <button type="submit" class="session-action" id="session-action">Запустить приём</button>
         </div>
         <p id="session-error" role="alert" hidden></p>
@@ -66,6 +111,15 @@
         <footer><span id="feed-source">После радиоканала</span><span class="metrics" id="feed-metrics">—</span></footer>
       </section>
 
+      <section class="frame-panel" aria-labelledby="frame-heading">
+        <h2 id="frame-heading">Кадры и очередь</h2>
+        <p id="radio-queue"></p>
+        <details id="frame-details" open>
+          <summary id="frame-caption">Последние кадры RX</summary>
+          <div class="frame-scroll"><table><thead><tr><th>Кадр</th><th>Тип</th><th>H.264, Б</th><th>Радиопакеты</th><th id="age-heading">До RX, мс</th><th title="По метке камеры, округлённой до периода выходного кадра">От камеры, мс</th></tr></thead>
+          <tbody id="frame-history"></tbody></table></div>
+        </details>
+      </section>
       <section id="journal" class="journal" aria-labelledby="journal-title">
         <header class="journal-header">
           <h2 id="journal-title">Журнал событий</h2>

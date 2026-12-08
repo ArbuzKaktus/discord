@@ -10,6 +10,15 @@ project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 bundle_dir="$project_dir/build/arm64/bundle"
 host=$1
 
+case "$host" in
+    radio@radio-tx.local|radio@radio-rx.local)
+        if [ -r "$project_dir/.secrets/pi-ssh-password" ]; then
+            export SSH_ASKPASS="$project_dir/scripts/pi-askpass.sh"
+            export SSH_ASKPASS_REQUIRE=force
+        fi
+        ;;
+esac
+
 if [ ! -x "$bundle_dir/radio-link" ] || [ ! -x "$bundle_dir/gettingstarted" ] || [ ! -f "$bundle_dir/librf24.so.1" ]; then
     echo "Run scripts/build.sh first." >&2
     exit 1

@@ -7,6 +7,8 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+from subprocess import run, TimeoutExpired
+from tempfile import TemporaryDirectory, NamedTemporaryFile
 import signal
 from threading import Condition, Lock, Thread
 from time import sleep
@@ -15,10 +17,11 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from pipeline import Pipeline
+from pipeline import CODEC_FIELDS, FILE_FORMATS, Pipeline
 
 ROOT = Path(__file__).resolve().parent.parent
 GROUPS = ("system", "tx", "rx", "radio", "packets", "errors")
+MAX_UPLOAD = 128 * 1024 * 1024
 MEDIA_TYPE = "multipart/x-mixed-replace; boundary=frame"
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -77,6 +80,13 @@ class RadioServer(ThreadingHTTPServer):
         self.peer = args.tx_peer
         self.peer_state = {"running": False}
         self.peer_lock = Lock()
+        self.upload_lock = Lock()
+        self.file_id = None
+        self.storage = None
+        if self.mode == "tx":
+            cache = Path.home() / ".cache" / "phys-radio"
+            cache.mkdir(parents=True, exist_ok=True)
+            self.storage = TemporaryDirectory(dir=cache)
         self.journal = Journal()
         self.pipeline = Pipeline(args.mode, args.radio, args.camera, args.test_pattern, self.journal.log)
         self.journal.log("system", f"Сервер radio-{args.mode} запущен")
@@ -124,6 +134,21 @@ def bounded_int(value, name, minimum, maximum, step=1):
     return value
 
 
+def validate_codec(video):
+    if not isinstance(video, dict):
+        raise ValueError("Укажите параметры H.264")
+    for key, minimum, maximum, step in (
+        ("width", 16, 1920, 2), ("height", 16, 1080, 2),
+        ("fps", 1, 30, 1), ("bitrateKbps", 1, 2000, 1), ("gop", 1, 300, 1),
+    ):
+        bounded_int(video.get(key), key, minimum, maximum, step)
+    if video["profile"] not in ("baseline", "main", "high"):
+        raise ValueError("Недопустимый профиль H.264")
+    if video["preset"] not in ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium"):
+        raise ValueError("Недопустимый пресет x264")
+    return {key: video[key] for key in CODEC_FIELDS}
+
+
 def validate_start(payload):
     channel = bounded_int(payload.get("channel"), "Радиоканал", 1, 82)
     if payload["mode"] == "rx":
@@ -131,11 +156,17 @@ def validate_start(payload):
     video = payload.get("video")
     if not isinstance(video, dict) or video.get("codec") != "h264":
         raise ValueError("Для передачи требуются параметры видео H.264")
-    for key, minimum, maximum, step in (
-        ("width", 16, 1920, 2), ("height", 16, 1080, 2),
-        ("fps", 1, 30, 1), ("bitrateKbps", 1, 2000, 1),
-    ):
-        bounded_int(video.get(key), key, minimum, maximum, step)
+    video = {"gop": video.get("fps"), "profile": "baseline", "preset": "ultrafast", **video}
+    validate_codec(video)
+    if video.get("source", "camera") not in ("camera", "file"):
+        raise ValueError("Неизвестный источник видео")
+    if video.get("source") == "file" and not isinstance(video.get("fileId"), str):
+        raise ValueError("Выберите видеофайл")
+    bounded_int(video.get("startMs", 0), "Позиция видео (мс)", 0, 2147483647)
+    bounded_int(video.get("queueFrames", 2), "Очередь TX", 1, 8)
+    for option in ("loop", "mirror"):
+        if type(video.get(option, False)) is not bool:
+            raise ValueError("Недопустимый параметр " + option)
     return channel, video
 
 
@@ -198,10 +229,62 @@ class Handler(BaseHTTPRequestHandler):
             while chunk := response.read1(65536):
                 self.write(chunk)
 
+    def _upload(self):
+        app = self.server
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 < size <= MAX_UPLOAD:
+            raise ValueError("Выберите видеофайл размером до 128 МиБ")
+        self.connection.settimeout(60)
+
+        def chunks():
+            remaining = size
+            while remaining:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    raise ValueError("Загрузка прервана")
+                remaining -= len(chunk)
+                yield chunk
+
+        if app.peer:
+            request = Request(app.peer + "/api/video-file", data=chunks(),
+                              headers={"Content-Length": str(size), "Content-Type": "application/octet-stream"})
+            with urlopen(request, timeout=90) as response:
+                return json.load(response)
+        if app.mode != "tx":
+            raise ValueError("Передатчик не настроен")
+        if not app.upload_lock.acquire(blocking=False):
+            raise ValueError("Идёт другая загрузка. Повторите после её завершения.")
+        try:
+            if app.pipeline.status()["running"]:
+                raise ValueError("Сначала остановите передачу")
+            with NamedTemporaryFile(dir=app.storage.name) as upload:
+                for chunk in chunks():
+                    upload.write(chunk)
+                upload.flush()
+                try:
+                    probe = run(["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                                 "-format_whitelist", FILE_FORMATS, "-select_streams", "V:0",
+                                 "-show_entries", "stream=codec_type", "-of", "csv=p=0", upload.name],
+                                capture_output=True, timeout=12)
+                except TimeoutExpired:
+                    raise ValueError("Не удалось прочитать видеофайл за 12 секунд")
+                if probe.returncode or b"video" not in probe.stdout.splitlines():
+                    raise ValueError("Выберите MP4, MOV, WebM, MKV, AVI или TS с видеодорожкой")
+                # Keep the previous selection usable until validation succeeds.
+                target = Path(app.storage.name)
+                link = target / "validated"
+                link.hardlink_to(upload.name)
+                link.replace(target / "video")
+            app.file_id = uuid4().hex
+            app.journal.log("tx", f"Видеофайл загружен · {size:,} байт")
+            return {"fileId": app.file_id}
+        finally:
+            app.upload_lock.release()
+
     def do_POST(self):
         app = self.server
         path = urlsplit(self.path).path
-        if path not in ("/api/start", "/api/stop"):
+        if path not in ("/api/start", "/api/stop", "/api/video-file", "/api/codec"):
             self.json_reply({"error": "Неизвестная команда"}, 404)
             return
         origin = self.headers.get("Origin")
@@ -209,6 +292,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply({"error": "Запрос с другого сайта"}, 403)
             return
         try:
+            if path == "/api/video-file":
+                self.json_reply(self._upload())
+                return
             if self.headers.get_content_type() != "application/json":
                 raise ValueError("Ожидается JSON")
             count = int(self.headers.get("Content-Length", "0"))
@@ -218,12 +304,28 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict) or payload.get("mode") not in ("tx", "rx"):
                 raise ValueError("Выберите передачу или приём")
             start = path == "/api/start"
+            apply_codec = path == "/api/codec"
             if start:
                 channel, video = validate_start(payload)
+            elif apply_codec:
+                if payload["mode"] != "tx":
+                    raise ValueError("Настройки кодека применяются на передатчике")
+                changes = validate_codec(payload.get("video"))
             if payload["mode"] == app.mode:
-                result = app.pipeline.start(channel, video) if start else app.pipeline.stop()
+                if start:
+                    with app.upload_lock:
+                        file_path = None
+                        if video and video.get("source") == "file":
+                            if app.file_id != video["fileId"]:
+                                raise ValueError("Выбранный файл устарел. Загрузите его ещё раз.")
+                            file_path = Path(app.storage.name) / "video"
+                        result = app.pipeline.start(channel, video, file_path)
+                elif apply_codec:
+                    result = app.pipeline.apply_codec(changes)
+                else:
+                    result = app.pipeline.stop()
             elif app.peer and payload["mode"] == "tx":
-                with app.peer_lock, app.remote(path, payload) as response:
+                with app.peer_lock, app.remote(path, payload, timeout=7) as response:
                     result = app.peer_state = json.load(response)
             else:
                 raise ValueError("Плата для выбранного режима не настроена")

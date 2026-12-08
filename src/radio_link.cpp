@@ -9,49 +9,67 @@
 #include <iostream>
 #include <string_view>
 #include <thread>
+#include <vector>
+#include <zlib.h>
 
 namespace {
-constexpr std::size_t transportSize = 188;
-constexpr std::size_t headerSize = 4;
 constexpr std::size_t payloadSize = 32;
+constexpr std::size_t headerSize = 5;
 constexpr std::size_t dataSize = payloadSize - headerSize;
-constexpr std::size_t fragments = (transportSize + dataSize - 1) / dataSize;
-constexpr std::uint8_t protocol = 0xA1;
+constexpr std::size_t frameHeader = 25;  // big-endian size, CRC32, IDR flag, TX and capture timestamps (ms)
+constexpr std::size_t maxFrame = 1024 * 1024;
+constexpr std::uint8_t protocol = 0xA4;
 constexpr std::uint8_t address[] = {'P', 'H', 'Y', 'S', '1'};
-using Transport = std::array<std::uint8_t, transportSize>;
 using Packet = std::array<std::uint8_t, payloadSize>;
 using Clock = std::chrono::steady_clock;
 
 volatile std::sig_atomic_t stopping = 0;
 void stop(int) { stopping = 1; }
 
+std::uint32_t read32(const std::uint8_t* p) {
+    std::uint32_t n = 0;
+    for (unsigned i = 0; i < 4; ++i) n = (n << 8) | p[i];
+    return n;
+}
+
 void transmit(RF24& radio) {
     radio.stopListening(address);
-    Transport data{};
+    std::vector<std::uint8_t> frame;
+    std::array<std::uint8_t, frameHeader> header{};
     std::uint16_t sequence = 0;
-    unsigned sent = 0;
-    unsigned dropped = 0;
+    unsigned sent = 0, dropped = 0;
     auto nextReport = Clock::now() + std::chrono::seconds(1);
-    while (!stopping && std::cin.read(reinterpret_cast<char*>(data.data()), data.size())) {
+    while (!stopping && std::cin.read(reinterpret_cast<char*>(header.data()), header.size())) {
+        const auto size = read32(header.data());
+        if (!size || size > maxFrame || header[8] > 1) {
+            std::cerr << "Некорректный заголовок кадра TX\n";
+            break;
+        }
+        frame.resize(frameHeader + size);
+        std::copy(header.begin(), header.end(), frame.begin());
+        if (!std::cin.read(reinterpret_cast<char*>(frame.data() + frameHeader), size)) break;
+        const auto started = Clock::now();
         bool complete = true;
-        for (std::size_t part = 0; part < fragments && !stopping; ++part) {
-            Packet packet{};
-            packet[0] = protocol;
-            packet[1] = static_cast<std::uint8_t>(sequence >> 8);
-            packet[2] = static_cast<std::uint8_t>(sequence);
-            packet[3] = static_cast<std::uint8_t>(part);
-            const auto offset = part * dataSize;
-            std::copy_n(data.begin() + offset, std::min(dataSize, data.size() - offset),
+        for (std::size_t offset = 0; offset < frame.size() && !stopping; offset += dataSize) {
+            const auto part = offset / dataSize;
+            Packet packet{protocol, static_cast<std::uint8_t>(sequence >> 8),
+                          static_cast<std::uint8_t>(sequence), static_cast<std::uint8_t>(part >> 8),
+                          static_cast<std::uint8_t>(part)};
+            std::copy_n(frame.data() + offset, std::min(dataSize, frame.size() - offset),
                         packet.begin() + headerSize);
-            if (!radio.write(packet.data(), packet.size())) {
+            if (Clock::now() - started > std::chrono::milliseconds(240) ||
+                !radio.writeFast(packet.data(), packet.size())) {
                 complete = false;
                 break;
             }
         }
+        const bool drained = radio.txStandBy();
+        complete = complete && drained;
+        std::cout.put(complete ? 1 : 0).flush();  // one credit per completed frame
         ++sequence;
         complete ? ++sent : ++dropped;
         if (Clock::now() >= nextReport) {
-            std::cerr << "packets TX: TS подтверждено " << sent << ", пропущено " << dropped << '\n';
+            std::cerr << "packets TX: кадров подтверждено " << sent << ", пропущено " << dropped << '\n';
             sent = dropped = 0;
             nextReport = Clock::now() + std::chrono::seconds(1);
         }
@@ -61,44 +79,63 @@ void transmit(RF24& radio) {
 void receive(RF24& radio) {
     radio.openReadingPipe(1, address);
     radio.startListening();
-    Transport data{};
-    std::uint16_t sequence = 0;
-    std::size_t next = 0;
-    unsigned received = 0;
+    std::vector<std::uint8_t> frame;
+    std::size_t size = 0;
+    std::uint16_t sequence = 0, expectedFrame = 0;
+    std::uint32_t checksum = 0;
+    unsigned nextPart = 0, received = 0, skipped = 0;
+    bool synced = false, idr = false;
+    std::array<std::uint8_t, frameHeader> header{};
     auto nextReport = Clock::now() + std::chrono::seconds(1);
     while (!stopping && std::cout) {
         if (!radio.available()) {
-            std::this_thread::sleep_for(std::chrono::microseconds(150));
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
             continue;
         }
         Packet packet{};
         radio.read(packet.data(), packet.size());
-        const auto part = packet[3];
-        if (packet[0] != protocol || part >= fragments) continue;
-
+        if (packet[0] != protocol) continue;
         const auto incoming = static_cast<std::uint16_t>((packet[1] << 8) | packet[2]);
+        const unsigned part = (packet[3] << 8) | packet[4];
+        auto data = packet.data() + headerSize;
+        std::size_t available = dataSize;
         if (part == 0) {
+            if (nextPart || expectedFrame != incoming) synced = false;
             sequence = incoming;
-            next = 0;
-        } else if (next == 0 || sequence != incoming) {
+            nextPart = 0;
+            frame.clear();
+            size = read32(data);
+            if (!size || size > maxFrame || data[8] > 1) {
+                synced = false;
+                continue;
+            }
+            std::copy_n(data, frameHeader, header.begin());
+            checksum = read32(data + 4);
+            idr = data[8] == 1;
+            data += frameHeader;
+            available -= frameHeader;
+        } else if (part != nextPart || incoming != sequence) {
+            synced = false;
+            nextPart = 0;
             continue;
         }
-        if (part != next) {
-            next = 0;
-            continue;
-        }
-        const auto offset = part * dataSize;
-        std::copy_n(packet.begin() + headerSize, std::min(dataSize, data.size() - offset),
-                    data.begin() + offset);
-        if (++next == fragments) {
-            next = 0;
-            if (data.front() != 0x47) continue;
-            std::cout.write(reinterpret_cast<const char*>(data.data()), data.size()).flush();
+        frame.insert(frame.end(), data, data + std::min(available, size - frame.size()));
+        ++nextPart;
+        if (frame.size() != size) continue;
+        nextPart = 0;
+        expectedFrame = static_cast<std::uint16_t>(sequence + 1);
+        synced = (idr || synced) && crc32(0, frame.data(), size) == checksum;
+        if (synced) {
+            std::cout.write(reinterpret_cast<const char*>(header.data()), header.size());
+            std::cout.write(reinterpret_cast<const char*>(frame.data()), size).flush();
             ++received;
+        } else {
+            ++skipped;
         }
         if (Clock::now() >= nextReport) {
-            std::cerr << "packets RX: собрано блоков TS " << received << '\n';
-            received = 0;
+            std::cerr << "packets RX: кадров передано декодеру " << received
+                      << ", целых по длине кадров отброшено " << skipped << '\n';
+            received = skipped = 0;
             nextReport = Clock::now() + std::chrono::seconds(1);
         }
     }
@@ -132,18 +169,18 @@ int main(int argc, char** argv) {
     }
     radio.setChannel(static_cast<std::uint8_t>(channel));
     radio.setPALevel(RF24_PA_LOW);
-    if (!radio.setDataRate(RF24_1MBPS)) {
-        std::cerr << "RF24: не удалось выставить скорость 1 Мбит/с\n";
+    if (!radio.setDataRate(RF24_2MBPS)) {
+        std::cerr << "RF24: не удалось выставить скорость 2 Мбит/с\n";
         return 1;
     }
     radio.setCRCLength(RF24_CRC_16);
     radio.setAutoAck(true);
-    radio.setRetries(2, 3);
+    radio.setRetries(1, 12);
     radio.disableDynamicPayloads();
     radio.setPayloadSize(payloadSize);
     radio.flush_rx();
     radio.flush_tx();
-    std::cerr << "radio RF24: канал " << channel << ", 1 Мбит/с\n";
+    std::cerr << "radio RF24: канал " << channel << ", 2 Мбит/с\n";
 
     if (mode == "tx") transmit(radio);
     else receive(radio);

@@ -19,7 +19,6 @@ const filters = document.getElementById("filters");
 const logs = document.getElementById("logs");
 const connection = document.getElementById("connection");
 const pauseButton = document.getElementById("pause");
-const demoButton = document.getElementById("demo");
 const sessionForm = document.getElementById("session");
 const sessionAction = document.getElementById("session-action");
 const codecApply = document.getElementById("codec-apply");
@@ -227,7 +226,6 @@ function renderSession() {
   radioSettings.disabled = running || changingSession;
   sessionAction.disabled = changingSession;
   sessionAction.formNoValidate = running;
-  demoButton.disabled = changingSession;
   sessionAction.dataset.running = String(running);
   sessionAction.textContent = `${action} ${role}`;
   sessionStatus.textContent = changingSession ? "Выполняем команду…" : running ? "Запущено" : "Остановлено";
@@ -428,7 +426,6 @@ function switchMode(useDemo) {
     live = null;
   }
   demo = useDemo;
-  demoButton.setAttribute("aria-pressed", String(demo));
   for (const history of histories.values()) history.length = 0;
   latestStatus = {};
   setMediaUrl("");
@@ -452,7 +449,6 @@ pauseButton.addEventListener("click", () => {
   pauseButton.textContent = paused ? "Продолжить" : "Пауза";
   if (!paused) for (const key of histories.keys()) renderLog(key);
 });
-demoButton.addEventListener("click", () => switchMode(!demo));
 sessionForm.addEventListener("submit", changeSession);
 resolution.addEventListener("change", renderSession);
 for (const button of viewButtons) {
